@@ -51,3 +51,58 @@ class Summary(BaseModel):
 
 # --- Database ---
 
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS expenses (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    date         TEXT    NOT NULL,
+    amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+    category     TEXT    NOT NULL,
+    description  TEXT    NOT NULL DEFAULT ''
+)
+"""
+
+
+def init_db():
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        conn.execute(SCHEMA)
+        conn.commit()
+
+
+def get_conn():
+    """Give each request its own database connection, and always close it afterwards."""
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row # rows behave like dictionaries: row["amount_cents"]
+    try:
+        yield conn
+    finally: 
+        conn.close()
+
+
+Conn = Annotated[sqlite3.Connection, Depends(get_conn)]
+MonthFilter = Annotated[str | None, Query(pattern=r"^\d{4}-\d{2}$", examples=["2026-12"])]
+
+
+# Money is stored as whole cents (integers), so there are never rounding errors
+def to_cents(amount: Decimal) -> int:
+    return int(amount * 100)
+
+
+def from_cents(cents: int) -> Decimal:
+    return (Decimal(cents) / 100).quantize(Decimal("0.01"))
+
+
+def row_to_expense(row) -> Expense:
+    return Expense(
+        id=row["id"],
+        date=row["date"],
+        amount=from_cents(row["amount_cents"]),
+        category=row["category"],
+        description=row["description"],
+    )
+
+
+def fetch_or_404(conn, expense_id: int):
+    row = conn.execute("SELECT * FROM expenses WHERE id = ?", (expense_id)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Expense {expense_id} not found")
+    return row
