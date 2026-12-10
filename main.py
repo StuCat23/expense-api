@@ -106,3 +106,96 @@ def fetch_or_404(conn, expense_id: int):
     if row is None:
         raise HTTPException(status_code=404, detail=f"Expense {expense_id} not found")
     return row
+
+
+# --- The app and endpoints ---
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_db() # runs once when the server starts
+    yield
+
+
+app = FastAPI(title="Expense Tracker API", version="1.0", lifespan=lifespan)
+
+
+@app.post("/expenses", response_model=Expense, status_code=status.HTTP_201_CREATED)
+def create_expense(expense: ExpenseIn, conn: Conn):
+    cur = conn.execute(
+        "INSERT INTO expenses (date, amount_cents, category, description) VALUES (?, ?, ?, ?)",
+        (expense.date.isoformat(), to_cents(expense.amount), expense.category.value, expense.description),
+    )
+    conn.commit()
+    return Expense(id=cur.lastrowid, **expense.model_dump())
+
+
+@app.get("/expenses", response_model=list[Expense])
+def list_expenses(
+    conn: Conn,
+    category: Category | None = None,
+    month: MonthFilter = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+):
+    sql = "SELECT * FROM expenses WHERE 1=1"
+    params = []
+    if category:
+        sql += " AND category = ?"
+        params.append(category.value)
+    if month:
+        sql += " AND date LIKE ?"
+        params.append(f"{month}-%")
+    sql += " ORDER BY date DESC, id DESC LIMIT ? OFFSET ?"
+    params += [limit, offset]
+    return [row_to_expense(r) for r in conn.execute(sql, params)]
+
+
+@app.get("/expenses/{expense_id}", response_model=Expense)
+def get_expense(expense_id: int, conn: Conn):
+    return row_to_expense(fetch_or_404(conn, expense_id))
+
+
+@app.put("/expenses/{expense_id}", response_model=Expense)
+def update_expense(expense_id: int, expense: ExpenseIn, conn: Conn):
+    fetch_or_404(conn, expense_id)
+    conn.execute(
+        "UPDATE expenses SET date = ?, amount_cents = ?, category = ?, description = ? WHERE id = ?",
+        (expense.date.isoformat(), to_cents(expense.amount), expense.category.value,
+         expense.description, expense_id),
+    )
+    conn.commit()
+    return Expense(id=expense_id, **expense.model_dump())
+
+
+@app.delete("/expenses/{expense_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_expense(expense_id: int, conn: Conn):
+    fetch_or_404(conn, expense_id)
+    conn.execute("DELETE FROM expenses WHERE id = ?", (expense_id,))
+    conn.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@app.get("/summary", response_model=Summary)
+def summary(conn: Conn, month: MonthFilter = None):
+    sql = "SELECT category, SUM(amount_cents) AS cents, COUNT(*) AS n FROM expenses"
+    params = []
+    if month: 
+        sql += " WHERE DATE LIKE ?"
+        params.append(f"{month}-%")
+    sql += " GROUP BY category ORDER BY cents DESC"
+
+    rows = conn.execute(sql, params).fetchall()
+    total_cents = sum(r["cents"] for r in rows)
+    return Summary(
+        month=month,
+        total=from_cents(total_cents),
+        by_category=[
+            CategoryTotal(
+                category=r["category"],
+                total=from_cents(r["cents"]),
+                count=r["n"],
+                percent=round(r["cents"] / total_cents * 100, 1),
+            )
+            for r in rows
+        ],
+    )
