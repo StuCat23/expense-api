@@ -102,7 +102,7 @@ def row_to_expense(row) -> Expense:
 
 
 def fetch_or_404(conn, expense_id: int):
-    row = conn.execute("SELECT * FROM expenses WHERE id = ?", (expense_id)).fetchone()
+    row = conn.execute("SELECT * FROM expenses WHERE id = ?", (expense_id,)).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail=f"Expense {expense_id} not found")
     return row
